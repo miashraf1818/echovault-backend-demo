@@ -222,8 +222,32 @@ class GroqClient:
                 ],
             )
         except Exception as e:  # noqa: BLE001 - SDK exceptions vary; we normalize them
-            logger.exception("Groq chat.completions call failed")
-            raise ApiError("UPSTREAM_LLM_ERROR", "Groq call failed.") from e
+            # Surface as much of the underlying error as we can without
+            # leaking the raw API key. The Groq SDK exposes `.status_code`
+            # on its rich exception classes, and `.response` for the body.
+            status_code = getattr(e, "status_code", None)
+            body_preview = ""
+            response = getattr(e, "response", None)
+            if response is not None:
+                try:
+                    body_preview = (response.text or "")[:300]
+                except Exception:  # pragma: no cover - defensive
+                    body_preview = ""
+            logger.exception(
+                "Groq chat.completions call failed (model=%s, status=%s, body=%s)",
+                model_name,
+                status_code,
+                body_preview,
+            )
+            # Build a user-facing message that includes the HTTP status
+            # so operators can diagnose at a glance from the standard
+            # error envelope without digging into Render logs.
+            detail = (
+                f"Groq call failed (HTTP {status_code})."
+                if status_code
+                else "Groq call failed."
+            )
+            raise ApiError("UPSTREAM_LLM_ERROR", detail) from e
 
         if not getattr(completion, "choices", None):
             raise ApiError("UPSTREAM_LLM_ERROR", "Groq returned no choices.")
