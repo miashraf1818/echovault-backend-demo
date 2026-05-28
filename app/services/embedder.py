@@ -326,7 +326,10 @@ def _build_default_embedder() -> Embedder:
     """Construct the embedder named by ``settings.embedding_provider``.
 
     Unknown providers fall back to ``local`` with a warning so a typo in
-    the env var doesn't take the demo down.
+    the env var doesn't take the demo down. If ``local`` is requested but
+    ``sentence-transformers`` isn't installed (the slim production image
+    omits it), we fall through to HuggingFace when a key is present, and
+    raise a clear configuration error otherwise.
     """
     settings = get_settings()
     provider = (settings.embedding_provider or "local").strip().lower()
@@ -337,7 +340,7 @@ def _build_default_embedder() -> Embedder:
                 "EMBEDDING_PROVIDER=huggingface but HUGGINGFACE_API_KEY is "
                 "empty; falling back to local BGE."
             )
-            return BGEEmbedder()
+            return _build_local_or_die(settings)
         logger.info(
             "Using HuggingFace Inference API for embeddings (%s)",
             settings.embed_model,
@@ -348,6 +351,33 @@ def _build_default_embedder() -> Embedder:
         logger.warning(
             "Unknown EMBEDDING_PROVIDER=%r; falling back to local.", provider
         )
+    return _build_local_or_die(settings)
+
+
+def _build_local_or_die(settings) -> Embedder:
+    """Build a local BGE embedder, or raise a clear error if torch is missing.
+
+    The slim production image omits ``sentence-transformers`` to fit in
+    Render's 512 MB free tier. A misconfigured deploy that flips
+    ``EMBEDDING_PROVIDER`` back to ``local`` would otherwise crash deep
+    in the embed call with a confusing ImportError; surfacing the issue
+    here gives operators an actionable message.
+    """
+    try:
+        import sentence_transformers  # noqa: F401 - presence check only
+    except ImportError as exc:
+        if settings.huggingface_api_key:
+            logger.warning(
+                "sentence-transformers is not installed; auto-switching to "
+                "HuggingFace Inference API since HUGGINGFACE_API_KEY is set."
+            )
+            return HFInferenceEmbedder()
+        raise RuntimeError(
+            "EMBEDDING_PROVIDER=local but sentence-transformers is not "
+            "installed in this image. Either install the [local] extra "
+            "(`pip install '.[local]'`) or set EMBEDDING_PROVIDER=huggingface "
+            "and supply HUGGINGFACE_API_KEY."
+        ) from exc
     return BGEEmbedder()
 
 

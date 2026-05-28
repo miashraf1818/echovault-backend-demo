@@ -14,17 +14,33 @@ dependencies = [
     "pydantic-settings>=2.4.0",
     "sqlmodel>=0.0.22",
     "qdrant-client>=1.11.0",
-    "sentence-transformers>=3.0.0",
     "groq>=0.11.0",
     "python-multipart>=0.0.9",
+    # `requests` is needed by the HuggingFace Inference embedder. We
+    # depend on it directly (rather than relying on the transitive copy
+    # from huggingface_hub) so the slim-image build doesn't accidentally
+    # drop it when sentence-transformers is excluded.
+    "requests>=2.31.0",
 ]
 
 [project.optional-dependencies]
+# `local` — needed only when EMBEDDING_PROVIDER=local. Pulls torch +
+# sentence-transformers (~250 MB RAM, ~1 GB on disk). Install with
+# `pip install ".[local]"` for dev, omit for tight-memory production
+# hosts (Render free tier) where the embedder calls HF Inference API.
+local = [
+    "sentence-transformers>=3.0.0",
+]
+
 dev = [
     "hypothesis>=6.112.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "httpx>=0.27.0",
+    # The dev profile inherits the local stack so contributors can run
+    # the full pipeline (and the property tests against real embeddings)
+    # without a second install step.
+    "sentence-transformers>=3.0.0",
 ]
 
 [build-system]
