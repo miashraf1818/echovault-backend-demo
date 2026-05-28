@@ -1,0 +1,72 @@
+# Render Blueprint for the EchoVault AI demo backend.
+#
+# Drop this file at the repo root and Render will offer a one-click
+# "New Blueprint Instance" deploy that wires the service end-to-end.
+# After connecting GitHub, every push to the configured branch redeploys.
+#
+# This blueprint targets Render's FREE web-service tier:
+#   * 512 MB RAM, 0.1 CPU
+#   * No persistent disk (the demo seed rebuilds on every cold start)
+#   * Sleeps after 15 min idle; first request after sleep takes ~30-60s
+#
+# To run on the free tier we route embeddings through HuggingFace's
+# Inference API instead of running `sentence-transformers` in-process —
+# torch + the BGE model wouldn't fit comfortably in 512 MB.
+#
+# See DEPLOY.md (section "Render free tier") for the step-by-step.
+
+services:
+  - type: web
+    name: echovault-backend-demo
+    runtime: docker
+    plan: free
+    region: singapore        # Closest free-tier region to India. Override
+                             # via the dashboard if you prefer Frankfurt /
+                             # Oregon / Ohio / Virginia.
+    branch: main
+    autoDeploy: true
+    healthCheckPath: /api/v1/health
+    dockerfilePath: ./Dockerfile
+
+    envVars:
+      # --- LLM (Groq) ----------------------------------------------------
+      # Set this in the Render dashboard. NEVER commit a real key.
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: llama-3.1-8b-instant
+
+      # --- Embedding provider --------------------------------------------
+      # The free tier can't fit torch + BGE in 512 MB. Route to HF.
+      - key: EMBEDDING_PROVIDER
+        value: huggingface
+      - key: HUGGINGFACE_API_KEY
+        sync: false           # set in dashboard
+      - key: EMBED_MODEL
+        value: BAAI/bge-small-en-v1.5
+
+      # --- Stores --------------------------------------------------------
+      # No persistent disk on free → keep everything ephemeral; the
+      # auto-seed step below rebuilds state on every boot.
+      - key: QDRANT_PATH
+        value: /tmp/qdrant
+      - key: METADATA_DB_PATH
+        value: /tmp/metadata.db
+
+      # --- Frontend / CORS -----------------------------------------------
+      - key: FRONTEND_ORIGIN
+        value: https://echovaultai.me,https://www.echovaultai.me
+
+      # --- Demo lifecycle ------------------------------------------------
+      - key: SESSION_TTL_HOURS
+        value: "1"
+      - key: MAX_UPLOAD_MB
+        value: "5"
+
+      # --- Cold-boot self-bootstrap --------------------------------------
+      # No persistent disk means the seed has to rebuild on every wake-up.
+      # Auto-seed reads the bundled assets and uses HF Inference for
+      # embeddings — total cold-start time ≈ 5-10s after the container
+      # is healthy. Without this, /demo/initialize would 503 forever.
+      - key: AUTO_SEED_ON_BOOT
+        value: "true"

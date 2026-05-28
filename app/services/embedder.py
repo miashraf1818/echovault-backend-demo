@@ -1,32 +1,61 @@
 """Embedding service.
 
-Wraps the BGE-small-en-v1.5 sentence-transformers model behind a small
-`Embedder` protocol so tests can substitute a deterministic `FakeEmbedder`.
+Two real implementations sit behind the `Embedder` protocol:
 
-The real implementation lazy-loads `sentence_transformers` (and downloads the
-model on first use) so module import remains cheap. This matters for two
-reasons:
+* :class:`BGEEmbedder` — runs `sentence-transformers` BGE-small-en-v1.5
+  in-process. Best for local dev and any host that can spare ~250 MB
+  of RAM for the model.
+* :class:`HFInferenceEmbedder` — calls HuggingFace's hosted Inference
+  API. Same model, no torch in our memory. Used in production on free
+  hosts (Render's 512 MB tier) where local inference would OOM.
 
-* The `/api/v1/health` endpoint should not pay a ~130 MB model-download cost
-  just to report status.
-* Unit tests that don't actually need real embeddings must run fast.
+A third :class:`FakeEmbedder` (deterministic SHA-256 hash projection)
+exists for tests so unit + integration runs stay fast and offline.
 
-Design ref: `.kiro/specs/mvp-live-demo/design.md`, Property 6.
+The active provider is chosen by ``settings.embedding_provider``:
+
+* ``local`` (default) → :class:`BGEEmbedder`
+* ``huggingface``     → :class:`HFInferenceEmbedder`
+                        (requires ``HUGGINGFACE_API_KEY`` to be set)
+
+Module-load is cheap: heavy imports (`sentence_transformers`,
+`requests`) happen lazily inside the chosen implementation, so the
+``/api/v1/health`` endpoint and unit tests don't pay a download/cold-load
+cost just to bind a dependency.
+
+Design ref: ``.kiro/specs/mvp-live-demo/design.md``, Property 6.
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import struct
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from app.config import get_settings
+from app.errors import ApiError
 
 if TYPE_CHECKING:  # pragma: no cover — typing only
     from sentence_transformers import SentenceTransformer
 
+logger = logging.getLogger(__name__)
+
 EMBEDDING_DIM = 384
+
+#: HuggingFace's stable Inference Providers endpoint. The legacy
+#: ``api-inference.huggingface.co`` host still works as a fallback if the
+#: per-model router URL is unavailable, but the canonical URL below is the
+#: one HF documents for new integrations.
+_HF_INFERENCE_URL_TEMPLATE = (
+    "https://api-inference.huggingface.co/pipeline/feature-extraction/{model}"
+)
+
+#: Cap on how long a single HF call can hang before we give up. The free
+#: tier occasionally cold-starts a model and we'd rather surface a clear
+#: error than block the upload pipeline indefinitely.
+_HF_TIMEOUT_SECONDS = 30.0
 
 
 @runtime_checkable
@@ -41,12 +70,17 @@ class Embedder(Protocol):
     def embed_batch(self, texts: list[str]) -> list[list[float]]: ...
 
 
-class BGEEmbedder:
-    """Real embedder backed by `sentence-transformers` BGE-small-en-v1.5.
+# ---------------------------------------------------------------------------
+# Local: sentence-transformers in-process
+# ---------------------------------------------------------------------------
 
-    The underlying model is loaded lazily on the first call to `embed` /
-    `embed_batch`. The model name comes from `settings.embed_model` by default
-    so it can be overridden via the `EMBED_MODEL` env var.
+
+class BGEEmbedder:
+    """Real embedder backed by ``sentence-transformers`` BGE-small-en-v1.5.
+
+    The underlying model is loaded lazily on the first call to ``embed`` /
+    ``embed_batch``. The model name comes from ``settings.embed_model`` so
+    it can be overridden via the ``EMBED_MODEL`` env var.
     """
 
     def __init__(self, model_name: str | None = None) -> None:
@@ -87,6 +121,134 @@ class BGEEmbedder:
         return [[float(x) for x in v.tolist()] for v in vecs]
 
 
+# ---------------------------------------------------------------------------
+# Remote: HuggingFace Inference API (free tier)
+# ---------------------------------------------------------------------------
+
+
+class HFInferenceEmbedder:
+    """Embedder that calls HuggingFace's Inference API instead of running
+    the model in-process.
+
+    The HF API returns one of two shapes for ``feature-extraction`` calls
+    against BGE:
+
+    * a flat ``list[float]`` (single input)
+    * a list of ``list[float]`` (batch input), one row per input
+
+    Both are normalized to a unit vector here so the rest of the pipeline
+    can treat HF and local outputs identically.
+
+    Network / SDK errors are translated to :class:`ApiError` with code
+    ``UPSTREAM_LLM_ERROR`` so the request-layer middleware can surface a
+    consistent envelope.
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model_name: str | None = None,
+    ) -> None:
+        settings = get_settings()
+        key = api_key if api_key is not None else settings.huggingface_api_key
+        if not key:
+            raise ValueError(
+                "HUGGINGFACE_API_KEY is not set. "
+                "Either configure the env var or switch EMBEDDING_PROVIDER=local."
+            )
+        self._api_key = key
+        self._model_name = model_name or settings.embed_model
+        self._endpoint = _HF_INFERENCE_URL_TEMPLATE.format(model=self._model_name)
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    def embed(self, text: str) -> list[float]:
+        if not text:
+            # HF returns a 400 on empty strings; emit a deterministic
+            # zero-but-unit vector so the chunker's "empty chunk" edge case
+            # never makes a network call.
+            return _zero_unit_vector(EMBEDDING_DIM)
+        result = self._call([text])
+        if not result:
+            return _zero_unit_vector(EMBEDDING_DIM)
+        return _l2_normalize(result[0])
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        result = self._call(texts)
+        return [_l2_normalize(vec) for vec in result]
+
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    def _call(self, inputs: list[str]) -> list[list[float]]:
+        # Local import keeps `requests` out of the module-load path; it's
+        # already a transitive dep of `huggingface_hub` which we always pull.
+        import requests
+
+        try:
+            response = requests.post(
+                self._endpoint,
+                headers={
+                    "Authorization": f"Bearer {self._api_key}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json={
+                    "inputs": inputs,
+                    # Cold model? Tell HF to wait rather than 503.
+                    "options": {"wait_for_model": True},
+                },
+                timeout=_HF_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as exc:
+            logger.exception("HF Inference request failed")
+            raise ApiError(
+                "UPSTREAM_LLM_ERROR",
+                "Embedding service unreachable (HuggingFace).",
+            ) from exc
+
+        if response.status_code >= 400:
+            body_preview = (response.text or "")[:240]
+            logger.warning(
+                "HF Inference returned %s: %s", response.status_code, body_preview
+            )
+            raise ApiError(
+                "UPSTREAM_LLM_ERROR",
+                f"Embedding service error ({response.status_code}).",
+            )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ApiError(
+                "UPSTREAM_LLM_ERROR",
+                "Embedding service returned non-JSON.",
+            ) from exc
+
+        # HF returns either a single `list[float]` or a `list[list[float]]`,
+        # depending on whether a single string or a list was sent. We always
+        # send a list, so we expect the latter — but normalise defensively.
+        if not isinstance(payload, list):
+            raise ApiError(
+                "UPSTREAM_LLM_ERROR",
+                "Embedding service returned unexpected shape.",
+            )
+        if payload and isinstance(payload[0], (int, float)):
+            # HF flattened a 1-element batch — re-wrap it.
+            payload = [payload]
+        return [list(map(float, row)) for row in payload]
+
+
+# ---------------------------------------------------------------------------
+# Test double
+# ---------------------------------------------------------------------------
+
+
 class FakeEmbedder:
     """Deterministic 384-dim hash-projection embedder for tests.
 
@@ -109,6 +271,11 @@ class FakeEmbedder:
         return [self.embed(t) for t in texts]
 
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
 def _hash_project(text: str, dim: int) -> list[float]:
     """Project `text` into a deterministic L2-normalized float vector."""
     out: list[float] = []
@@ -125,22 +292,77 @@ def _hash_project(text: str, dim: int) -> list[float]:
 
     norm = math.sqrt(sum(x * x for x in out))
     if norm == 0.0:
-        # Astronomically unlikely, but keep the function total.
         out[0] = 1.0
         norm = 1.0
     return [x / norm for x in out]
 
 
+def _l2_normalize(vec: list[float]) -> list[float]:
+    """Return a unit-norm copy of *vec*; falls back to a deterministic
+    canonical unit vector for the all-zeros input."""
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm == 0.0:
+        return _zero_unit_vector(len(vec) or EMBEDDING_DIM)
+    return [x / norm for x in vec]
+
+
+def _zero_unit_vector(dim: int) -> list[float]:
+    """A deterministic unit vector for empty / zero inputs."""
+    out = [0.0] * dim
+    if dim:
+        out[0] = 1.0
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Default factory
+# ---------------------------------------------------------------------------
+
+
 _default_embedder: Embedder | None = None
 
 
-def get_embedder() -> Embedder:
-    """Return a process-cached default `BGEEmbedder` instance.
+def _build_default_embedder() -> Embedder:
+    """Construct the embedder named by ``settings.embedding_provider``.
 
-    Construction is cheap (the heavy model is not loaded until first `embed`
-    call), so this is safe to call from request handlers.
+    Unknown providers fall back to ``local`` with a warning so a typo in
+    the env var doesn't take the demo down.
+    """
+    settings = get_settings()
+    provider = (settings.embedding_provider or "local").strip().lower()
+
+    if provider == "huggingface":
+        if not settings.huggingface_api_key:
+            logger.warning(
+                "EMBEDDING_PROVIDER=huggingface but HUGGINGFACE_API_KEY is "
+                "empty; falling back to local BGE."
+            )
+            return BGEEmbedder()
+        logger.info(
+            "Using HuggingFace Inference API for embeddings (%s)",
+            settings.embed_model,
+        )
+        return HFInferenceEmbedder()
+
+    if provider != "local":
+        logger.warning(
+            "Unknown EMBEDDING_PROVIDER=%r; falling back to local.", provider
+        )
+    return BGEEmbedder()
+
+
+def get_embedder() -> Embedder:
+    """Return a process-cached embedder instance.
+
+    The first call selects an implementation from the active settings
+    (``EMBEDDING_PROVIDER`` env var). Subsequent calls return the same
+    instance so the heavy local model isn't reloaded between requests.
+
+    Tests that need a different provider should swap the FastAPI
+    dependency override for ``get_embedder`` rather than mutating this
+    module-level cache.
     """
     global _default_embedder
     if _default_embedder is None:
-        _default_embedder = BGEEmbedder()
+        _default_embedder = _build_default_embedder()
     return _default_embedder

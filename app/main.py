@@ -40,7 +40,7 @@ from app.api.v1 import demo as demo_router
 from app.api.v1 import health as health_router
 from app.api.v1 import memories as memories_router
 from app.api.v1.dependencies import get_session_manager
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.errors import register_exception_handlers
 from app.infrastructure.session_manager import SessionManager
 
@@ -114,6 +114,61 @@ def flush_all_user_sessions(session_manager: SessionManager) -> int:
     return session_manager.sweep_expired(now=far_future)
 
 
+async def _auto_seed(settings: Settings) -> None:
+    """Build (or refresh) the demo seed session at startup.
+
+    On hosts without persistent storage (Render free tier, etc.) the
+    Qdrant + SQLite stores are empty on every cold boot. Without seed
+    data, ``/api/v1/demo/initialize`` would return ``DEPENDENCY_DOWN``.
+    Running the seed loader during the lifespan startup keeps the demo
+    self-bootstrapping with no manual ``flyctl ssh ... seed_demo.py``
+    step.
+
+    This is opt-in (``AUTO_SEED_ON_BOOT=true``) because dev runs that
+    already executed ``make seed`` shouldn't pay the cost on every reload.
+    """
+    # Local import keeps the heavy seed pipeline out of module-load.
+    from app.api.v1.dependencies import (
+        get_embedder,
+        get_metadata_store,
+        get_vector_store,
+    )
+    from app.services.demo_seed import (
+        SEED_SESSION_ID,
+        build_seed_session,
+    )
+
+    metadata_store = get_metadata_store()
+    vector_store = get_vector_store()
+
+    # If the seed already exists (e.g. mounted volume on a paid host),
+    # short-circuit so we don't re-embed on every reload.
+    existing = metadata_store.get_session(SEED_SESSION_ID)
+    existing_chunks = metadata_store.list_chunks(SEED_SESSION_ID)
+    if existing is not None and existing_chunks:
+        logger.info(
+            "Auto-seed: skipping (seed session already present, %d chunks).",
+            len(existing_chunks),
+        )
+        return
+
+    embedder = get_embedder()
+    logger.info("Auto-seed: building demo seed session at boot…")
+    started = datetime.now(timezone.utc)
+    # `use_cache=False` forces a fresh enrich+embed pass, since the
+    # gzipped cache lives in the image (read-only). We could honour the
+    # cache, but on free hosts it's small enough that re-running keeps
+    # things simple.
+    await build_seed_session(
+        embedder=embedder,
+        vector_store=vector_store,
+        metadata_store=metadata_store,
+        use_cache=True,
+    )
+    elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+    logger.info("Auto-seed: complete in %.1fs.", elapsed)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan: launch the sweep loop, flush on shutdown.
@@ -125,6 +180,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     session_manager = get_session_manager()
     sweep_task = start_background_sweep(session_manager, SWEEP_INTERVAL_SECONDS)
+
+    # Auto-seed on boot when AUTO_SEED_ON_BOOT=true. Free hosts (Render's
+    # 512 MB tier, etc.) don't keep a persistent disk between cold starts,
+    # so the seed Qdrant + SQLite state must be rebuilt every wake-up.
+    # The flag is opt-in so dev runs that already ran `make seed` don't
+    # waste time rebuilding.
+    settings = get_settings()
+    if settings.auto_seed_on_boot:
+        try:
+            await _auto_seed(settings)
+        except Exception:  # noqa: BLE001 - never block startup
+            logger.exception("auto-seed on boot failed; /demo/initialize will return 503 until seeded")
+
     try:
         yield
     finally:

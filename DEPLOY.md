@@ -1,158 +1,107 @@
 # Deploying EchoVault AI
 
 Two repos, two deploys. Frontend → Vercel (already connected to
-`echovaultai.me`). Backend → Fly.io (this repo). They communicate over
-HTTPS with CORS.
+`echovaultai.me`). Backend → **Render free tier** (this repo). They
+communicate over HTTPS with CORS.
 
 This guide is a copy-pasteable runbook. Do the backend first so you have
 its public URL before configuring Vercel.
+
+> **Free-tier reality check.** Render's free web service plan is 512 MB
+> RAM, no persistent disk, and the container sleeps after 15 minutes of
+> idle. To fit in that budget we:
+>
+> * route embeddings through **HuggingFace's free Inference API** instead
+>   of running `sentence-transformers` in-process (~130 MB saved),
+> * **auto-seed on every boot** since `/tmp` is wiped between cold starts.
+>
+> Cold start after sleep takes ~30-60s. Subsequent requests are instant
+> until the next sleep.
 
 ---
 
 ## 0. Prerequisites
 
-- A Groq API key (https://console.groq.com/keys). The dev value in your
-  local `.env` is fine to reuse, but you can also create a separate prod
-  key and rotate it independently.
-- An empty GitHub repo for the backend. You said you created
-  `github.com/miashraf1818/echovault-backend-demo` — that's the one.
-- A Fly.io account. Sign in at https://fly.io and verify your email + add
-  a credit card (free tier still requires it).
-- The `flyctl` CLI:
-  ```bash
-  brew install flyctl    # macOS
-  # or: curl -L https://fly.io/install.sh | sh
-  flyctl version
-  ```
+- A [Groq API key](https://console.groq.com/keys). Your local key works
+  fine; you can also create a separate prod key.
+- A [HuggingFace account](https://huggingface.co) and a **Read** access
+  token. Settings → Access Tokens → New token. Format `hf_xxxxxxx…`.
+- A [Render account](https://render.com). Free, no credit card required.
+- The backend GitHub repo: `github.com/miashraf1818/echovault-backend-demo`
+  (you already created this).
 
 ---
 
-## 1. Backend → Fly.io
+## 1. Backend → Render
 
-### 1a. Initialize the git repo and push to GitHub
+### 1a. Push this repo to GitHub
 
 From the backend repo root:
 
 ```bash
 cd ~/Demo\ for\ EchoVaultAI/echovault-backend-demo
 
-# Sanity-check what's about to be committed. The .gitignore already
-# excludes .env, .qdrant/, *.db, .venv, .pytest_cache, etc. — but
-# verify before pushing.
-git init -b main
+# The .gitignore excludes .env, .qdrant/, *.db, .venv etc., so this is
+# safe. Run `git status` first if you want to double-check.
+git status
 git add .
-git status        # confirm no .env, .qdrant/, *.db, .venv files appear
-git commit -m "Initial commit: EchoVault AI demo backend"
+git commit -m "Render-ready: HF embeddings + auto-seed + render.yaml"
 
-git remote add origin git@github.com:miashraf1818/echovault-backend-demo.git
+git remote add origin https://github.com/miashraf1818/echovault-backend-demo.git
+# (or git@github.com:miashraf1818/echovault-backend-demo.git over SSH)
 git push -u origin main
 ```
 
-If `git@…` SSH fails, use the HTTPS URL from GitHub instead.
+### 1b. Create the Render service from the blueprint
 
-### 1b. Authenticate `flyctl`
+The repo ships a `render.yaml` blueprint, so Render wires the service in
+a single click:
 
-```bash
-flyctl auth login    # opens a browser
+1. Go to https://dashboard.render.com/blueprints → **New Blueprint Instance**
+2. Connect the GitHub repo `echovault-backend-demo`
+3. Render reads `render.yaml`, shows you a one-service plan, and asks for
+   the two secrets it can't infer:
+   - `GROQ_API_KEY` — paste your `gsk_…` key
+   - `HUGGINGFACE_API_KEY` — paste your `hf_…` token
+4. Click **Apply**. Render builds the Docker image and deploys.
+
+The first build takes ~3-4 minutes (PyTorch wheels are big even though we
+don't actually load the model in production). Subsequent deploys are ~1 min.
+
+### 1c. Watch the boot logs
+
+Open the service → **Logs**. Within ~10s of the container starting you
+should see:
+
+```
+INFO     uvicorn.error: Application startup complete.
+INFO     app.main: background sweep loop started (interval=300.0s)
+INFO     app.services.embedder: Using HuggingFace Inference API for embeddings (BAAI/bge-small-en-v1.5)
+INFO     app.main: Auto-seed: building demo seed session at boot…
+INFO     app.main: Auto-seed: complete in 7.3s.
 ```
 
-### 1c. First deploy — `flyctl launch` (one time only)
+If you see `Auto-seed: skipping (seed session already present, …)` after
+a redeploy, that means the container reused a warm volume — fine.
+
+### 1d. Capture the URL + verify
+
+Render assigns `https://echovault-backend-demo.onrender.com` (or similar
+based on your service name). Confirm it via:
 
 ```bash
-cd ~/Demo\ for\ EchoVaultAI/echovault-backend-demo
-flyctl launch --no-deploy --copy-config --region bom
-```
-
-Walk through the prompts:
-
-- **App name:** pick something like `echovault-backend-demo` (must be globally
-  unique on Fly). Note the URL Fly assigns — typically
-  `https://<your-app-name>.fly.dev`. You'll need it for the frontend.
-- **Postgres / Redis:** No to both. The backend uses embedded Qdrant +
-  SQLite on a Fly volume.
-- **Deploy now?:** No. We need to set secrets and create the volume first.
-
-Fly writes your app name into `fly.toml` and creates the app on its end.
-
-### 1d. Create the persistent volume
-
-```bash
-flyctl volumes create echovault_data --region bom --size 1
-```
-
-(`bom` = Mumbai. Use whatever region you set in `fly.toml`. 1 GB is
-plenty for the demo dataset.)
-
-### 1e. Set production secrets
-
-The only true secret is the Groq key. Everything else is non-secret env
-configured in `[env]` inside `fly.toml`.
-
-```bash
-flyctl secrets set GROQ_API_KEY="gsk_••••••"
-```
-
-(Optional: rotate later with the same command. `flyctl secrets list` to
-see what's set, `flyctl secrets unset GROQ_API_KEY` to clear.)
-
-### 1f. Deploy
-
-```bash
-flyctl deploy
-```
-
-The first deploy will:
-
-1. Build the Docker image (~2-3 minutes; sentence-transformers + torch
-   are heavy).
-2. Push it to Fly's registry.
-3. Boot one machine in your region with the volume mounted at `/data`.
-4. Run the HTTP healthcheck against `/api/v1/health`.
-
-When it's green:
-
-```bash
-curl -s https://<your-app-name>.fly.dev/api/v1/health | jq
+curl -s https://echovault-backend-demo.onrender.com/api/v1/health | jq
 # Expect: { "status": "ok", "data": { "status": "ok", "dependencies": { ... } }, "error": null }
-```
 
-### 1g. Build the demo seed (one-time, runs on the production VM)
-
-The seed script populates the Qdrant store with the synthetic sample
-data so `/demo/initialize` has something to clone. Run it once on the
-deployed VM:
-
-```bash
-flyctl ssh console -C "python /app/scripts/seed_demo.py"
-```
-
-This downloads the BGE model into the volume's `HF_HOME` cache (one
-time) and writes 13 enriched chunks to `/data/qdrant` + `/data/metadata.db`.
-Subsequent restarts are instant — the volume keeps both stores warm.
-
-Verify:
-
-```bash
-curl -s -X POST https://<your-app-name>.fly.dev/api/v1/demo/initialize \
+curl -s -X POST https://echovault-backend-demo.onrender.com/api/v1/demo/initialize \
   -H "Content-Type: application/json" -d '{}' | jq '.data.chunk_count'
 # Expect: 13
 ```
 
-If you ever need to wipe and reseed:
-
-```bash
-flyctl ssh console -C "rm -rf /data/qdrant /data/metadata.db && python /app/scripts/seed_demo.py"
-```
-
-### 1h. Capture the backend URL
-
-You'll need it for Vercel. It's:
-
-```
-https://<your-app-name>.fly.dev
-```
-
-Confirm it on the Fly dashboard or via `flyctl info`.
+If `/demo/initialize` returns `DEPENDENCY_DOWN`, the auto-seed step
+hasn't finished yet (free-tier cold starts can take 60s) or HF didn't
+authenticate. Wait 30s and retry, or scroll the logs for
+`HUGGINGFACE_API_KEY` errors.
 
 ---
 
@@ -166,10 +115,10 @@ In the Vercel dashboard for the `echo-vault-intelligence` project:
 
 | Key | Value | Environments |
 |---|---|---|
-| `VITE_BACKEND_URL` | `https://<your-app-name>.fly.dev` | Production (and Preview if you want demos on PR builds) |
+| `VITE_BACKEND_URL` | `https://echovault-backend-demo.onrender.com` (use the URL Render gave you) | Production (and Preview) |
 | `VITE_FORMSPREE_ID` | `xaqkaayp` | Production, Preview, Development |
 
-`VITE_FORMSPREE_ID` is optional — the app falls back to that same id from
+`VITE_FORMSPREE_ID` is optional — the app falls back to the same id from
 `src/services/waitlist.ts`. Setting it explicitly makes prod swappable.
 
 Don't put `localhost` in the production environment.
@@ -191,15 +140,16 @@ https://vercel.com/dashboard.
 
 After the Vercel deploy goes green:
 
-1. Open https://echovaultai.me/demo (and https://www.echovaultai.me/demo)
-2. The DemoHero should render. The health check on mount should succeed
-   — if you see the `ErrorState` banner, `VITE_BACKEND_URL` is wrong or
-   the Fly app is down.
+1. Open https://echovaultai.me/demo (and https://www.echovaultai.me/demo).
+2. **Cold-start warning.** If the Render service has been idle, the first
+   request will take ~30-60 seconds. The page will show the `ErrorState`
+   banner briefly while `/health` times out, then succeed on retry. The
+   "Retry" button is wired for exactly this.
 3. Click **Try with sample data** → 13 chunks render → ask a question →
    verify a grounded answer with citation badges.
 4. Click **Upload your own** → drop the bundled
    `app/data/seed/whatsapp_sample.txt` → pipeline animates → chat works.
-5. Open https://echovaultai.me/waitlist → submit your real email → check
+5. Open https://echovaultai.me/waitlist → submit a real email → check
    your Formspree dashboard for the new submission.
 
 If any step fails, the runbook in `SMOKE_TEST.md` has the per-stage
@@ -213,67 +163,62 @@ diagnostics.
 
 ```bash
 cd ~/Demo\ for\ EchoVaultAI/echovault-backend-demo
-git push origin main   # GitHub copy stays in sync
-flyctl deploy          # actually pushes to Fly
+git push origin main
 ```
 
-GitHub-driven auto-deploy is **not** wired up by default. If you want it,
-the Fly side ships an Action — see https://fly.io/docs/launch/continuous-deployment-with-github-actions/.
+`autoDeploy: true` in `render.yaml` triggers a fresh build on every push.
 
-### Rotate the Groq key
+### Rotate the Groq or HF key
 
-```bash
-flyctl secrets set GROQ_API_KEY="gsk_new_key"
-```
-
-Fly redeploys the machine automatically.
+Render dashboard → Service → **Environment** → edit the value → **Save**.
+Render redeploys the service automatically.
 
 ### Tail logs
 
-```bash
-flyctl logs        # follow the live tail
-flyctl status      # machine health
-```
+Render dashboard → Service → **Logs** (live tail, free).
 
-### Cold-start timing
+### Free-tier sleep
 
-The `auto_stop_machines = "stop"` setting in `fly.toml` lets the VM go
-to sleep when idle. First request after sleep takes ~5-15 seconds (the
-HuggingFace cache is on the volume, so the BGE model loads from local
-disk rather than re-downloading). If that's too slow for your demo
-audience, switch to `auto_stop_machines = false` and pay for the always-on
-machine — Fly's free tier covers ~720 hours/month of `shared-cpu-1x`,
-which is one always-on machine.
+Render's free web service stops the container after 15 minutes of
+inactivity. The first request after sleep takes ~30-60s while the
+container warms up and the auto-seed rebuilds. If that's too slow:
 
-### Free-tier cost
+- Upgrade to the **Starter** plan (~$7/month) to stay always-on.
+- Or use a free uptime ping (e.g.
+  [UptimeRobot](https://uptimerobot.com)) to hit `/api/v1/health` every
+  5 minutes. Render explicitly disallows this for keeping free services
+  alive — it's a TOS gray area, weigh accordingly.
 
-Mumbai is **not** in Fly's free-tier region list. The smallest
-`shared-cpu-1x` 1 GB machine is roughly $5/month always-on. Use
-`auto_stop_machines = "stop"` (the default in `fly.toml`) to drop that to
-near-zero when there's no traffic — you only pay for actual seconds of
-machine runtime.
+### Memory limits
+
+The free tier caps at 512 MB RAM. With `EMBEDDING_PROVIDER=huggingface`
+the steady-state footprint is ~150-200 MB. If you ever flip back to
+`local`, the BGE model alone needs ~250 MB more and you'll OOM under
+load.
 
 ---
 
 ## 4. Quick reference: env / secrets
 
-### Backend (Fly.io)
+### Backend (Render)
 
 | Var | Set via | Purpose |
 |---|---|---|
-| `GROQ_API_KEY` | `flyctl secrets set` | Required. Enrichment + reflection. |
-| `FRONTEND_ORIGIN` | `fly.toml [env]` | CORS allow-list. Comma-separated for apex + www. |
-| `QDRANT_PATH` | `fly.toml [env]` | `/data/qdrant`. Lives on the volume. |
-| `METADATA_DB_PATH` | `fly.toml [env]` | `/data/metadata.db`. Lives on the volume. |
-| `EMBED_MODEL`, `GROQ_MODEL` | `fly.toml [env]` | Pinned at deploy time. |
-| `SESSION_TTL_HOURS`, `MAX_UPLOAD_MB` | `fly.toml [env]` | Demo lifecycle + upload cap. |
-| `HF_HOME`, `TRANSFORMERS_CACHE`, `SENTENCE_TRANSFORMERS_HOME` | `fly.toml [env]` | Send the BGE model cache to the volume. |
+| `GROQ_API_KEY` | Render dashboard | Required. Enrichment + reflection. |
+| `HUGGINGFACE_API_KEY` | Render dashboard | Required when `EMBEDDING_PROVIDER=huggingface`. |
+| `EMBEDDING_PROVIDER` | `render.yaml` | `huggingface` in prod, `local` in dev. |
+| `FRONTEND_ORIGIN` | `render.yaml` | CORS allow-list. Comma-separated for apex + www. |
+| `QDRANT_PATH` | `render.yaml` | `/tmp/qdrant` (ephemeral on free tier). |
+| `METADATA_DB_PATH` | `render.yaml` | `/tmp/metadata.db` (ephemeral on free tier). |
+| `EMBED_MODEL`, `GROQ_MODEL` | `render.yaml` | Pinned at deploy time. |
+| `SESSION_TTL_HOURS`, `MAX_UPLOAD_MB` | `render.yaml` | Demo lifecycle + upload cap. |
+| `AUTO_SEED_ON_BOOT` | `render.yaml` | `true` on free hosts so `/demo/initialize` works after sleep. |
 
 ### Frontend (Vercel)
 
 | Var | Where | Purpose |
 |---|---|---|
-| `VITE_BACKEND_URL` | Vercel dashboard | Public Fly URL. Required in production. |
+| `VITE_BACKEND_URL` | Vercel dashboard | Public Render URL. Required in production. |
 | `VITE_FORMSPREE_ID` | Vercel dashboard | Optional. Defaults to `xaqkaayp`. |
 
 That's the entire surface. No other secrets cross either boundary.
