@@ -44,12 +44,14 @@ logger = logging.getLogger(__name__)
 
 EMBEDDING_DIM = 384
 
-#: HuggingFace's stable Inference Providers endpoint. The legacy
-#: ``api-inference.huggingface.co`` host still works as a fallback if the
-#: per-model router URL is unavailable, but the canonical URL below is the
-#: one HF documents for new integrations.
+#: HuggingFace's Inference API endpoint. The legacy
+#: ``api-inference.huggingface.co`` host was retired in 2024-2025; HF now
+#: routes feature-extraction through the new "Inference Providers"
+#: gateway at ``router.huggingface.co``. We pin the ``hf-inference``
+#: provider explicitly so the call goes to HF's own free-tier hosting
+#: rather than being silently dispatched to a paid third-party provider.
 _HF_INFERENCE_URL_TEMPLATE = (
-    "https://api-inference.huggingface.co/pipeline/feature-extraction/{model}"
+    "https://router.huggingface.co/hf-inference/models/{model}/pipeline/feature-extraction"
 )
 
 #: Cap on how long a single HF call can hang before we give up. The free
@@ -200,8 +202,9 @@ class HFInferenceEmbedder:
                 },
                 json={
                     "inputs": inputs,
-                    # Cold model? Tell HF to wait rather than 503.
-                    "options": {"wait_for_model": True},
+                    # Legacy `options.wait_for_model` was retired with the
+                    # router migration; the new gateway queues the request
+                    # automatically when the model is cold. No options needed.
                 },
                 timeout=_HF_TIMEOUT_SECONDS,
             )
