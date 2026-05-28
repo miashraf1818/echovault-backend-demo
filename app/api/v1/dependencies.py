@@ -33,7 +33,7 @@ from app.infrastructure.metadata_store import MetadataStore
 from app.infrastructure.session_manager import SessionManager
 from app.infrastructure.vector_store import VectorStore
 from app.services.chunker import TemporalChunker
-from app.services.embedder import BGEEmbedder, Embedder
+from app.services.embedder import Embedder
 from app.services.enricher import EmotionalEnricher
 from app.services.parser import WhatsAppParser
 from app.services.pipeline import Pipeline
@@ -59,14 +59,18 @@ def get_vector_store() -> VectorStore:
 
 @lru_cache(maxsize=1)
 def get_embedder() -> Embedder:
-    """Process-wide BGE-small-en-v1.5 embedder.
+    """Process-wide embedder selected by ``settings.embedding_provider``.
 
-    Construction is cheap; the underlying model is lazy-loaded on the first
-    embed call. Returning the protocol type keeps callers decoupled from the
-    concrete class so tests can swap in :class:`FakeEmbedder` without
-    subclassing.
+    Routes through :func:`app.services.embedder.get_embedder` so the
+    same provider-selection logic (local vs. HuggingFace Inference)
+    applies to request-time injection, the auto-seed boot hook, and the
+    seed-script CLI. Returning the protocol type keeps callers decoupled
+    from the concrete class so tests can swap in :class:`FakeEmbedder`
+    via ``app.dependency_overrides`` without subclassing.
     """
-    return BGEEmbedder()
+    from app.services.embedder import get_embedder as _select_embedder
+
+    return _select_embedder()
 
 
 @lru_cache(maxsize=1)
