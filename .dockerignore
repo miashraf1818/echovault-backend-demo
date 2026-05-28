@@ -1,0 +1,48 @@
+# Anything that shouldn't ship in the production image.
+# Mirrors `.gitignore` plus a few build-only artifacts.
+
+# Python build / cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+build/
+dist/
+
+# Virtualenvs (use the container's site-packages instead)
+.venv/
+venv/
+env/
+
+# Local secrets — `flyctl secrets` is the only way these reach prod
+.env
+.env.*
+!.env.example
+
+# Local data stores — the Fly volume hosts these in prod
+.qdrant/
+*.db
+*.sqlite
+*.sqlite3
+.metadata.db
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+
+# Tests don't run inside the prod image
+tests/
+
+# Editor / OS / VCS noise
+.git/
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+
+# Spec docs / smoke test markdown — keep them out of the runtime image
+.kiro/
+SMOKE_TEST.md

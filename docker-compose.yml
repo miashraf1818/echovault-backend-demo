@@ -1,0 +1,68 @@
+# EchoVault AI — MVP Live Demo backend.
+#
+# Brings up the FastAPI backend plus a Qdrant container. The backend ships
+# with Qdrant in *embedded / file-backed* mode (see app/infrastructure/
+# vector_store.py and the QDRANT_PATH env var), so for the MVP the embedded
+# store is the source of truth. The standalone `qdrant` service below is
+# wired in with a persistent volume and an internal hostname so a future
+# refactor can switch the backend over to Qdrant's server protocol without
+# changing this compose surface.
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: echovault-backend-demo:latest
+    container_name: echovault-backend
+    # Non-secret defaults come from .env.example; the developer's `.env`
+    # (gitignored) overlays it for secrets like GROQ_API_KEY. The long-form
+    # entry marks `.env` as optional so first-time `make docker` doesn't
+    # fail before the developer copies the example file.
+    env_file:
+      - .env.example
+      - path: .env
+        required: false
+    environment:
+      # Override paths so both the embedded Qdrant store and the SQLite
+      # metadata DB land on the named volume mounted at /data. This keeps
+      # data persistent across `docker compose down && up` cycles.
+      QDRANT_PATH: /data/qdrant
+      METADATA_DB_PATH: /data/metadata.db
+      # Address of the standalone Qdrant service inside the compose
+      # network. Unused by the embedded-mode store today, but visible in
+      # the container's environment for forward-compatibility.
+      QDRANT_URL: http://qdrant:6333
+    ports:
+      - "8000:8000"
+    volumes:
+      - backend_data:/data
+    depends_on:
+      - qdrant
+    healthcheck:
+      # Use the application's own health endpoint as the liveness signal.
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: echovault-qdrant
+    ports:
+      # 6333 = REST, 6334 = gRPC. Exposing both makes it easy to point a
+      # future server-mode client at the running container.
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  # Persists the backend's embedded Qdrant store and SQLite metadata DB
+  # across container restarts.
+  backend_data:
+  # Persists the standalone Qdrant service's storage.
+  qdrant_storage:

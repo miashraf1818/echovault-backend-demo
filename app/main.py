@@ -1,0 +1,200 @@
+"""FastAPI application entrypoint.
+
+Wires the application instance, CORS, and v1 router registration. Routers
+themselves (health, memories, chat, demo) are added in subsequent tasks of the
+`mvp-live-demo` spec.
+
+Background lifecycle (Task 5.4 / Requirements 11.4, 11.5)
+---------------------------------------------------------
+On application startup we launch a single ``asyncio`` task that calls
+:meth:`SessionManager.sweep_expired` every :data:`SWEEP_INTERVAL_SECONDS`
+seconds. The loop swallows individual sweep exceptions so a transient Qdrant
+or SQLite failure does not kill the worker.
+
+On shutdown (e.g. ``SIGTERM`` from the container runtime) we:
+
+1. Cancel the sweep task and await its termination.
+2. Flush every **non-seed** session by invoking ``sweep_expired`` with a
+   far-future timestamp — :func:`MetadataStore.list_expired_sessions`
+   excludes seeded sessions, so the demo template survives restarts while
+   user uploads are scrubbed before the process exits.
+
+The loop and the flush are exposed as module-level helpers
+(:func:`start_background_sweep`, :func:`flush_all_user_sessions`) so unit
+tests can drive them directly without standing up a real FastAPI lifespan.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import AsyncIterator
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.v1 import chat as chat_router
+from app.api.v1 import demo as demo_router
+from app.api.v1 import health as health_router
+from app.api.v1 import memories as memories_router
+from app.api.v1.dependencies import get_session_manager
+from app.config import get_settings
+from app.errors import register_exception_handlers
+from app.infrastructure.session_manager import SessionManager
+
+logger = logging.getLogger(__name__)
+
+
+# --- Background sweep configuration ------------------------------------------
+# Production cadence per the design (Requirement 11.5): every 5 minutes.
+# Exposed as a module attribute so tests can monkeypatch a faster interval
+# without rewiring the lifespan.
+SWEEP_INTERVAL_SECONDS: float = 300.0
+
+
+async def _sweep_loop(
+    session_manager: SessionManager, interval_seconds: float
+) -> None:
+    """Run :meth:`SessionManager.sweep_expired` on a fixed cadence.
+
+    The loop is structured so that:
+
+    * ``asyncio.sleep`` is the cancellation point — when the lifespan
+      cancels us during shutdown, ``CancelledError`` propagates and the
+      task ends cleanly.
+    * Any exception raised by ``sweep_expired`` itself is logged and
+      swallowed so a single bad sweep (e.g. a transient SQLite lock or
+      Qdrant hiccup) does not prevent future sweeps from running.
+    """
+    logger.info(
+        "background sweep loop started (interval=%.1fs)", interval_seconds
+    )
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+        except asyncio.CancelledError:
+            logger.info("background sweep loop cancelled")
+            raise
+        try:
+            swept = session_manager.sweep_expired()
+            if swept:
+                logger.info("background sweep removed %d session(s)", swept)
+        except Exception:  # noqa: BLE001 - keep the loop alive
+            logger.exception("sweep_expired raised; continuing loop")
+
+
+def start_background_sweep(
+    session_manager: SessionManager, interval_seconds: float
+) -> "asyncio.Task[None]":
+    """Schedule :func:`_sweep_loop` on the running event loop and return it.
+
+    Extracted from the lifespan so unit tests can call it directly with a
+    short interval and assert behavior without spinning up a FastAPI app.
+    """
+    return asyncio.create_task(
+        _sweep_loop(session_manager, interval_seconds),
+        name="echovault-session-sweep",
+    )
+
+
+def flush_all_user_sessions(session_manager: SessionManager) -> int:
+    """Delete every non-seed session synchronously.
+
+    Implementation note: ``MetadataStore.list_expired_sessions`` already
+    filters out ``kind == "seed"``, so we can flush every user session by
+    asking the manager to sweep with a timestamp far in the future. This
+    keeps the cleanup logic in one place (``sweep_expired``) instead of
+    duplicating the vector-store-then-metadata-store ordering here.
+
+    Returns the number of sessions removed.
+    """
+    far_future = datetime.now(timezone.utc) + timedelta(days=365 * 100)
+    return session_manager.sweep_expired(now=far_future)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Application lifespan: launch the sweep loop, flush on shutdown.
+
+    See module docstring for the rationale. Wrapped as an
+    ``asynccontextmanager`` so FastAPI can manage startup / shutdown via
+    the modern lifespan protocol (the deprecated ``@app.on_event`` hooks
+    are intentionally avoided).
+    """
+    session_manager = get_session_manager()
+    sweep_task = start_background_sweep(session_manager, SWEEP_INTERVAL_SECONDS)
+    try:
+        yield
+    finally:
+        # Cancel the loop and absorb the resulting CancelledError so
+        # shutdown stays clean even if the task is mid-sleep.
+        sweep_task.cancel()
+        try:
+            await sweep_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001 - never block shutdown
+            logger.exception("background sweep task raised during shutdown")
+        # Flush all user sessions before the process exits so we never
+        # retain user uploads across a deploy (Requirement 11.5).
+        try:
+            flushed = flush_all_user_sessions(session_manager)
+            if flushed:
+                logger.info(
+                    "flushed %d non-seed session(s) during shutdown", flushed
+                )
+        except Exception:  # noqa: BLE001 - never block shutdown
+            logger.exception("flush_all_user_sessions failed during shutdown")
+
+
+def create_app() -> FastAPI:
+    """Build and configure the FastAPI application.
+
+    Kept as a factory so tests can construct fresh instances with overridden
+    settings if needed.
+    """
+    settings = get_settings()
+
+    app = FastAPI(
+        title="EchoVault AI — MVP Live Demo",
+        version="0.1.0",
+        description=(
+            "Backend for the EchoVault AI Temporal Emotional RAG demo. "
+            "Exposes a versioned REST API under /api/v1."
+        ),
+        lifespan=lifespan,
+    )
+
+    # CORS — allow the frontend origin(s) configured via FRONTEND_ORIGIN.
+    # Accepts either a single origin or a comma-separated list, so a
+    # production deploy can serve both apex and `www` subdomains without
+    # an extra config field. Empty entries are filtered out.
+    cors_origins = [
+        origin.strip()
+        for origin in settings.frontend_origin.split(",")
+        if origin.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins or [settings.frontend_origin],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Exception handlers — convert ApiError, HTTPException, and uncaught
+    # exceptions into the standard `{ status, data, error }` envelope.
+    register_exception_handlers(app)
+
+    # --- v1 router registration -----------------------------------------------
+    app.include_router(health_router.router, prefix="/api/v1")
+    app.include_router(memories_router.router, prefix="/api/v1")
+    app.include_router(chat_router.router, prefix="/api/v1")
+    app.include_router(demo_router.router, prefix="/api/v1")
+
+    return app
+
+
+app = create_app()

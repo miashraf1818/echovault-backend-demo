@@ -1,0 +1,108 @@
+# Fly.io application config for the EchoVault AI demo backend.
+#
+# This file is the single source of truth for how the backend is deployed
+# to Fly.io. It pins the app to a single VM instance with a persistent
+# volume (so Qdrant + SQLite state survives restarts), runs the existing
+# Dockerfile unchanged, and exposes a single HTTPS port.
+#
+# Two things are intentionally left out:
+#   * `app` name — set on first `flyctl launch` so the user can pick.
+#   * Secrets — `GROQ_API_KEY` is set via `flyctl secrets set` (NEVER
+#     committed). See README / DEPLOY.md for the exact command.
+#
+# Apply changes via `flyctl deploy`.
+
+# Pin the primary region. Update via `flyctl regions list` + `flyctl regions
+# set <code>` if you want low-latency from a different geography. Mumbai
+# (`bom`) is the default since this project's first audience is in India;
+# Frankfurt (`fra`), London (`lhr`), and US East (`iad`) are common
+# alternatives.
+primary_region = "bom"
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+
+[build]
+  # Use the existing Dockerfile at the repo root. No buildpack / nixpack.
+  dockerfile = "Dockerfile"
+
+# ---------------------------------------------------------------------------
+# Runtime env (non-secret defaults; secrets live in `flyctl secrets`)
+# ---------------------------------------------------------------------------
+
+[env]
+  # Qdrant + SQLite both live on the persistent volume mounted at /data
+  # so demo sessions survive restarts.
+  QDRANT_PATH        = "/data/qdrant"
+  METADATA_DB_PATH   = "/data/metadata.db"
+
+  # The seed cache is small (a single gzipped JSON file). Storing it on
+  # the volume means /demo/initialize stays fast across restarts even if
+  # Groq is briefly unavailable.
+  EMBED_MODEL        = "BAAI/bge-small-en-v1.5"
+  GROQ_MODEL         = "llama-3.1-8b-instant"
+
+  # Allow both apex and `www` subdomains for the live site.
+  FRONTEND_ORIGIN    = "https://echovaultai.me,https://www.echovaultai.me"
+
+  SESSION_TTL_HOURS  = "1"
+  MAX_UPLOAD_MB      = "5"
+
+  # Tell HuggingFace to cache the BGE model on the volume so a fresh VM
+  # doesn't re-download ~130 MB on every cold boot.
+  HF_HOME            = "/data/hf-cache"
+  TRANSFORMERS_CACHE = "/data/hf-cache"
+  SENTENCE_TRANSFORMERS_HOME = "/data/hf-cache"
+
+# ---------------------------------------------------------------------------
+# Persistent storage (Fly Volume)
+# ---------------------------------------------------------------------------
+#
+# The volume is created the first time you deploy with:
+#
+#   flyctl volumes create echovault_data --region bom --size 1
+#
+# 1 GB is plenty for the demo dataset; bump the `--size` later via
+# `flyctl volumes extend` if a real upload corpus grows the embedded store.
+
+[mounts]
+  source      = "echovault_data"
+  destination = "/data"
+
+# ---------------------------------------------------------------------------
+# HTTP service
+# ---------------------------------------------------------------------------
+
+[http_service]
+  internal_port      = 8000
+  force_https        = true
+  # The expiry sweeper holds a single in-memory cache; running multiple
+  # machines would mean each had its own copy. Keep it pinned to one for
+  # the demo. Scale-out later requires moving sessions to Postgres.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes          = ["app"]
+
+  [[http_service.checks]]
+    interval     = "30s"
+    timeout      = "5s"
+    grace_period = "60s"
+    method       = "GET"
+    path         = "/api/v1/health"
+
+# ---------------------------------------------------------------------------
+# VM size — start small, scale up via `flyctl scale vm`.
+# ---------------------------------------------------------------------------
+#
+# `shared-cpu-1x` with 1 GB of RAM is enough to run the demo: the BGE
+# model (~130 MB) plus FastAPI + the embedded Qdrant fits comfortably.
+# Bump to `shared-cpu-2x` / 2 GB if cold-start lag during model loading
+# becomes annoying, or to a `performance-*` preset if you start serving
+# real traffic.
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"
+  cpus = 1
